@@ -28,7 +28,7 @@ class DinoV3Dataset(Dataset):
     def __init__(self, csv_path: str, image_dir: str, processor):
         df = pl.read_csv(csv_path)
 
-        img_col = "Image_name"
+        img_col = "Path"
 
         self.image_ids: List[str] = df[img_col].to_list()
 

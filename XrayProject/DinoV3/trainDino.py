@@ -4,6 +4,9 @@ import polars as pl
 import torch
 import os
 import numpy as np
+from sklearn.metrics import roc_auc_score, roc_curve
+import time
+import matplotlib.pyplot as plt
 from transformers import AutoImageProcessor, DINOv3ConvNextModel
 from CreateDinoDataset import DinoV3Dataset
 from createDino import DinoV3
@@ -26,7 +29,7 @@ LABEL_COLS = [
 ]
 
 class earlyStopping:
-    def __init__(self, patience: int =5, min_delta: float =0.0):
+    def __init__(self, patience: int=5, min_delta: float =0.0):
         self.patience = patience
         self.min_delta = min_delta
         self.counter = 0
@@ -59,6 +62,59 @@ def compute_pos_weight(csv_path: str, image_col: str = "Image_name"):
     pos_weight = neg_counts / (pos_counts + eps)
     return torch.tensor(pos_weight, dtype=torch.float32)
 
+def get_curent_lr(optimizer):
+    return float(optimizer.param_groups[0]['lr'])
+
+def get_auc_roc(labels: np.ndarray, predictions: np.ndarray, label_names: list):
+    per_label_auc = {}
+    roc = {}
+    aucs = []
+
+    for i, name in enumerate(label_names):
+        yt = labels[:, i]
+        yp = predictions[:, i]
+
+        if np.unique(yt).shape[0] < 2:
+            per_label_auc[name] = 'N/A'
+            continue
+            
+        auc = float(roc_auc_score(yt, yp))
+        per_label_auc[name] = auc
+        aucs.append(auc)
+
+        fpr, tpr, _ = roc_curve(yt, yp)
+        roc[name] = (fpr, tpr)
+
+    mean_auc = np.mean(aucs) if len(aucs) > 0 else None
+    return mean_auc, per_label_auc, roc
+
+def plot_save_roc(roc_data, out_path: str, epoch: int):
+    os.makedirs(out_path, exist_ok=True)
+
+    plt.figure()
+    for label, (fpr, tpr) in roc_data.items():
+        plt.plot(fpr, tpr, label=label)
+    plt.plot([0, 1], [0, 1], linestyle='--')
+    plt.xlabel('False Positive Rate')
+    plt.ylabel('True Positive Rate')
+    plt.title(f'ROC Curves - Epoch {epoch}')
+    plt.legend(fontsize=7, ncol=2)
+    plt.savefig(os.path.join(out_path, f'roc_epoch_{epoch}.png'))
+    plt.close()
+
+    per_class_path = os.path.join(out_path, 'per_class')
+    os.makedirs(per_class_path, exist_ok=True)
+    for label, (fpr, tpr) in roc_data.items():
+        plt.figure()
+        plt.plot(fpr, tpr)
+        plt.plot([0, 1], [0, 1], linestyle='--')
+        plt.xlabel('False Positive Rate')
+        plt.ylabel('True Positive Rate')
+        plt.title(f'ROC Curve - {label} - Epoch {epoch}')
+        plt.legend()
+        plt.savefig(os.path.join(per_class_path, f'roc_{label}_epoch_{epoch}.png'))
+        plt.close()
+
 def train_dino(model, dataloader: DataLoader, epoch: int, device: torch.device, optimizer, criterion):
     model.train()
     loss = 0.0
@@ -71,17 +127,14 @@ def train_dino(model, dataloader: DataLoader, epoch: int, device: torch.device, 
         optimizer.zero_grad()
 
         logits = model(pixel_values)
-        loss = criterion(logits, labels)
+        batch_loss = criterion(logits, labels)
 
-        loss.backward()
+        batch_loss.backward()
         optimizer.step()
 
-        loss += loss.item()
+        loss += batch_loss.item()
         n_batches += 1
-
-        print(f"Epoch {epoch} | " f"Batch {batch_idx+1}/{len(dataloader)} | " f"Batch Loss: {loss.item():.4f}")
-
-
+        
     return loss / max(n_batches, 1)
 
 def evaluate_dino(model, dataloader: DataLoader, device: torch.device, criterion, threshold: float = 0.5):
@@ -90,6 +143,7 @@ def evaluate_dino(model, dataloader: DataLoader, device: torch.device, criterion
     n_batches = 0
 
     labels = []
+    allProbs = []
     predictions = []
 
     for pixel_values, batchLabels in dataloader:
@@ -104,23 +158,32 @@ def evaluate_dino(model, dataloader: DataLoader, device: torch.device, criterion
         probs = torch.sigmoid(logits)
         preds = (probs >= threshold).float()
 
+        allProbs.append(probs.cpu())
         predictions.append(preds.cpu())
         labels.append(batchLabels.cpu())
 
     avg_loss = loss / max(n_batches, 1)
 
+    probabilities = torch.cat(allProbs, dim=0).cpu().detach().numpy()
     predictions = torch.cat(predictions, dim=0)
     labels = torch.cat(labels, dim=0)
     correct = (predictions == labels).float()
     avgAcc = correct.mean().item()
+    mean_auc, per_class_auc, roc_data = get_auc_roc(labels, probabilities, LABEL_COLS)
 
-    return {"avg_loss": avg_loss, "avg_accuracy": avgAcc}
+    return {
+        "avg_loss": float(avg_loss),
+        "mean_auc": mean_auc,
+        "per_class_auc": per_class_auc,
+        "roc_data": roc_data,
+        "avg_accuracy": avgAcc
+    }
 
 def main():
     print("Starting DinoV3 Training")
-    train_csv = "Dataset/xray_slam/train_split.csv"
-    val_csv = "Dataset/xray_slam/val_split.csv"
-    image_dir = "Dataset/xray_slam/train1"
+    train_csv = "Dataset/CheXpert-v1.0-small/train.csv"
+    val_csv = "Dataset/CheXpert-v1.0-small/valid.csv"
+    image_dir = "Dataset"
 
     backbone_model = "facebook/dinov3-convnext-tiny-pretrain-lvd1689m"
     batch_size = 64
@@ -129,18 +192,19 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
+    out_dir = "checkpoints"
+    roc_dir = os.path.join(out_dir, "roc_curves")
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(roc_dir, exist_ok=True)
 
     processor = AutoImageProcessor.from_pretrained(backbone_model)
-
-    df_train = pl.read_csv(train_csv)
-    label_cols = df_train.select(LABEL_COLS)
     num_labels = len(LABEL_COLS)
 
     train_dataset = DinoV3Dataset(train_csv, image_dir, processor)
     val_dataset = DinoV3Dataset(val_csv, image_dir, processor)
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, persistent_workers=True, prefetch_factor=4)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=6, pin_memory=True, persistent_workers=True, prefetch_factor=4)
 
     model = DinoV3(num_classes=num_labels).to(device)
 
@@ -148,22 +212,49 @@ def main():
 
     criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
 
     best_val_loss = float("inf")
-
     early_stopper = earlyStopping(patience=5, min_delta=0.0005)
 
+    log_path = os.path.join("checkpoints", "metrics.csv")
+    if not os.path.exists(log_path):
+        with open(log_path, "w") as f:
+            f.write("epoch,train_loss_mean,val_loss_mean,lr,epoch_time_sec,mean_auc,"+ ",".join([f"auc_{c.replace(' ', '_')}" for c in LABEL_COLS]) + "\n")
+
     for epoch in range(num_epochs):
+        t0 = time.perf_counter()
         print(f"Epoch {epoch+1}/{num_epochs}")
         train_loss = train_dino(model, train_loader, epoch, device, optimizer, criterion)
         val_metrics = evaluate_dino(model, val_loader, device, criterion)
 
+        epoch_time = time.perf_counter() - t0
+        curr_lr = get_curent_lr(optimizer)
+
         val_loss = val_metrics["avg_loss"]
         val_accuracy = val_metrics["avg_accuracy"]
+        mean_auc = val_metrics["mean_auc"]
+        per_class_auc = val_metrics["per_class_auc"]
+        roc_data = val_metrics["roc_data"]
 
-        print(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {train_loss:.4f} - Val Loss: {val_loss:.4f} - Val Acc: {val_accuracy:.4f}")
+        plot_save_roc(roc_data, roc_dir, epoch + 1)
+        scheduler.step(mean_auc)
+
+        auc_vals = []
+
+        for label in LABEL_COLS:
+            auc = per_class_auc.get(label, 'N/A')
+            if isinstance(auc, (float, np.floating)):
+                auc_vals.append(f"{auc:.6f}")
+            else:
+                auc_vals.append('0.0')
+
+        print(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {train_loss:.4f} - Val Loss: {val_loss:.4f} - Val Acc: {val_accuracy:.4f} - Mean AUC: {mean_auc:.4f} - LR: {curr_lr:.6f} - Time: {epoch_time:.1f}s")
+        with open(log_path, "a") as f:
+            f.write(f"{epoch+1},{train_loss:.6f},{val_loss:.6f},{curr_lr:.6f},{epoch_time:.1f},{mean_auc:.6f}," + ",".join(auc_vals) + "\n")
+
         early_stopper.step(val_loss)
-
+        
         if early_stopper.early_stop:
             print("Early stopping triggered.")
             break
